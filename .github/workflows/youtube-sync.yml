@@ -1,0 +1,83 @@
+name: Sync MPVERZE YouTube releases
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 * * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: youtube-catalogue
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Update YouTube catalogue
+        shell: python
+        run: |
+          import json
+          import re
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from xml.etree import ElementTree as ET
+
+          channel = "UCZSgoiRIhHmnMds7x8GCqMA"
+          url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel}"
+          request = Request(url, headers={"User-Agent": "Mozilla/5.0"})
+          with urlopen(request, timeout=30) as response:
+              feed = ET.parse(response)
+
+          ns = {
+              "a": "http://www.w3.org/2005/Atom",
+              "yt": "http://www.youtube.com/xml/schemas/2015",
+          }
+          entries = feed.findall("a:entry", ns)
+          if not entries:
+              raise ValueError("YouTube returned an empty feed")
+
+          path = Path("catalogue/youtube.json")
+          tracks = json.loads(path.read_text()) if path.exists() else {}
+
+          for entry in entries:
+              if entry.findtext("yt:channelId", namespaces=ns) != channel:
+                  raise ValueError("Unexpected YouTube channel")
+
+              video = entry.findtext("yt:videoId", namespaces=ns) or ""
+              title = entry.findtext("a:title", namespaces=ns) or ""
+              published = entry.findtext("a:published", namespaces=ns)
+              if not re.fullmatch(r"[\w-]{11}", video, re.ASCII) or not title or not published:
+                  raise ValueError("Incomplete YouTube entry")
+
+              if re.search(r"\binspired\s+(?:re)?mix(?:es)?\b", title, re.I):
+                  shelf = "Vinyl Inspired Mixes"
+              elif re.search(r"\boriginal soundtrack\b|\bOST\b", title, re.I):
+                  shelf = "Original Soundtracks"
+              else:
+                  continue
+
+              tracks[video] = {
+                  **tracks.get(video, {}),
+                  "title": title,
+                  "playlist": shelf,
+                  "published": published,
+                  "url": f"https://www.youtube.com/watch?v={video}",
+                  "thumbnail": f"https://i.ytimg.com/vi/{video}/hqdefault.jpg",
+              }
+
+          path.parent.mkdir(exist_ok=True)
+          path.write_text(json.dumps(tracks, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+
+      - name: Save catalogue changes
+        run: |
+          git add catalogue/youtube.json
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update MPVERZE YouTube catalogue"
+          git push
